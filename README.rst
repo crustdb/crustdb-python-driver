@@ -37,7 +37,7 @@ Features
 
 Installation
 ------------
-This repository vendors the Apache Cassandra Python Driver 3.30.1 release
+This repository contains the Apache Cassandra Python Driver 3.30.1 release
 (``cassandra_driver-3.30.1.tar.gz`` from dist.apache.org, SHA-256
 ``0c6a3e1428f7c6a9aa6c944b9c47a37cd2cdbeb5b5a82d42c33afdd56f14e398``) with two
 local additions. The package version is ``3.30.1+crustdb.2``.
@@ -58,15 +58,36 @@ local additions. The package version is ``3.30.1+crustdb.2``.
   rebuild keeps the usable connections. Nodes without the extension keep their
   ordinary Scylla or Cassandra behavior.
 
-Install it from the repository root with::
+Install a release tag with pip::
 
-    $ python3 -m pip install ./third_party/cassandra-python-driver
+    $ python3 -m pip install "cassandra-driver @ git+https://github.com/crustdb/crustdb-python-driver.git@v3.30.1+crustdb.2"
+
+or install a checkout from its root with::
+
+    $ python3 -m pip install .
 
 Native builds need Python development headers, a C compiler and libev
 development headers. Generated Cython sources stay under ``build/cython``.
 
+The ``scylla-driver`` distribution installs the same top-level ``cassandra``
+package. Uninstall it before installing this driver: pip does not remove a
+differently named distribution, a leftover compiled ``cassandra/shard_info``
+extension would shadow ``shard_info.py``, and uninstalling ``scylla-driver``
+afterwards would delete files of this driver.
+
 For more complete installation instructions, see the
 `installation guide <https://docs.datastax.com/en/developer/python-driver/latest/installation/index.html>`_.
+
+Tests
+-----
+The unit tests of the local additions run against the installed package::
+
+    $ python3 -m pip install . pytest
+    $ pytest tests/unit
+
+Use the ``pytest`` command, not ``python3 -m pytest``: the module form puts the
+checkout's source ``cassandra`` package, which has no compiled extensions,
+ahead of the installed one.
 
 Documentation
 -------------
