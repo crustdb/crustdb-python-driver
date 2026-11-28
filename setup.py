@@ -108,12 +108,14 @@ if try_cython:
                        extra_compile_args=compile_args)
                        for m in cython_candidates],
                        nthreads=build_concurrency,
+                       build_dir='build/cython',
                        exclude_failures=True))
 
         exts.extend(cythonize(
             Extension("*", ["cassandra/*.pyx"],
                       extra_compile_args=compile_args),
-                      nthreads=build_concurrency))
+                      nthreads=build_concurrency,
+                      build_dir='build/cython'))
     except Exception as exc:
         sys.stderr.write("Failed to cythonize one or more modules. These will not be compiled as extensions (optional).\n")
         sys.stderr.write("Cython error: %s\n" % exc)

@@ -19,7 +19,9 @@ import errno
 from functools import wraps, partial, total_ordering
 from heapq import heappush, heappop
 import io
+import itertools
 import logging
+import random
 import socket
 import struct
 import sys
@@ -43,6 +45,7 @@ from cassandra.protocol import (ReadyMessage, AuthenticateMessage, OptionsMessag
                                 AuthResponseMessage, AuthChallengeMessage,
                                 AuthSuccessMessage, ProtocolException,
                                 RegisterMessage, ReviseRequestMessage)
+from cassandra.protocol_features import ProtocolFeatures
 from cassandra.segment import SegmentCodec, CrcException
 from cassandra.util import OrderedDict
 
@@ -117,6 +120,12 @@ HEADER_DIRECTION_MASK = 0x80
 
 frame_header_v1_v2 = struct.Struct('>BbBi')
 frame_header_v3 = struct.Struct('>BhBi')
+
+# Local port range searched for a shard-aware connection: a node that
+# advertises SCYLLA_SHARD_AWARE_PORT assigns a connection to shard
+# (source port % shard count). Ported from the ScyllaDB Python driver 3.29.11.
+DEFAULT_LOCAL_PORT_LOW = 49152
+DEFAULT_LOCAL_PORT_HIGH = 65535
 
 
 class EndPoint(object):
@@ -670,6 +679,33 @@ class _ConnectionIOBuffer(object):
             self.reset_io_buffer()
 
 
+class ShardAwarePortGenerator:
+    """Yields local ports that map to one shard, starting at a random port."""
+
+    def __init__(self, start_port: int, end_port: int):
+        self.start_port = start_port
+        self.end_port = end_port
+
+    @staticmethod
+    def _align(value: int, total_shards: int):
+        shift = value % total_shards
+        if shift == 0:
+            return value
+        return value + total_shards - shift
+
+    def generate(self, shard_id: int, total_shards: int):
+        start = self._align(random.randrange(self.start_port, self.end_port), total_shards) + shard_id
+        beginning = self._align(self.start_port, total_shards) + shard_id
+        available_ports = itertools.chain(range(start, self.end_port, total_shards),
+                                          range(beginning, start, total_shards))
+
+        for port in available_ports:
+            yield port
+
+
+DefaultShardAwarePortGenerator = ShardAwarePortGenerator(DEFAULT_LOCAL_PORT_LOW, DEFAULT_LOCAL_PORT_HIGH)
+
+
 class Connection(object):
 
     CALLBACK_ERR_THREAD_THRESHOLD = 100
@@ -753,6 +789,13 @@ class Connection(object):
 
     _on_orphaned_stream_released = None
 
+    features = None
+    """
+    :class:`~cassandra.protocol_features.ProtocolFeatures` negotiated with the
+    node: its shard of this connection, its sharding layout and the CRustDB
+    extension. Before the SUPPORTED response it holds only the requested shard.
+    """
+
     @property
     def _iobuf(self):
         # backward compatibility, to avoid any change in the reactors
@@ -762,7 +805,7 @@ class Connection(object):
                  ssl_options=None, sockopts=None, compression=True,
                  cql_version=None, protocol_version=ProtocolVersion.MAX_SUPPORTED, is_control_connection=False,
                  user_type_map=None, connect_timeout=None, allow_beta_protocol_version=False, no_compact=False,
-                 ssl_context=None, on_orphaned_stream_released=None):
+                 ssl_context=None, on_orphaned_stream_released=None, shard_id=None, total_shards=None):
 
         # TODO next major rename host to endpoint and remove port kwarg.
         self.endpoint = host if isinstance(host, EndPoint) else DefaultEndPoint(host, port)
@@ -817,6 +860,9 @@ class Connection(object):
 
         self.lock = RLock()
         self.connected_event = Event()
+        self.features = ProtocolFeatures(shard_id=shard_id)
+        self.total_shards = total_shards
+        self.original_endpoint = self.endpoint
 
     @property
     def host(self):
@@ -847,26 +893,43 @@ class Connection(object):
         raise NotImplementedError()
 
     @classmethod
-    def factory(cls, endpoint, timeout, *args, **kwargs):
+    def factory(cls, endpoint, timeout, host_conn=None, *args, **kwargs):
         """
         A factory function which returns connections which have
         succeeded in connecting and are ready for service (or
         raises an exception otherwise).
+
+        A pool passes itself as `host_conn` so that its shutdown also closes
+        connections that are still being established.
         """
         start = time.time()
         kwargs['connect_timeout'] = timeout
         conn = cls(endpoint, *args, **kwargs)
-        elapsed = time.time() - start
-        conn.connected_event.wait(timeout - elapsed)
-        if conn.last_error:
-            if conn.is_unsupported_proto_version:
-                raise ProtocolVersionUnsupported(endpoint, conn.protocol_version)
-            raise conn.last_error
-        elif not conn.connected_event.is_set():
-            conn.close()
-            raise OperationTimedOut("Timed out creating connection (%s seconds)" % timeout)
-        else:
-            return conn
+        if host_conn is not None:
+            with host_conn._lock:
+                host_conn._pending_connections.append(conn)
+                shutting_down = host_conn.is_shutdown
+            if shutting_down:
+                conn.close()
+        try:
+            elapsed = time.time() - start
+            conn.connected_event.wait(timeout - elapsed)
+            if conn.last_error:
+                if conn.is_unsupported_proto_version:
+                    raise ProtocolVersionUnsupported(endpoint, conn.protocol_version)
+                raise conn.last_error
+            elif not conn.connected_event.is_set():
+                conn.close()
+                raise OperationTimedOut("Timed out creating connection (%s seconds)" % timeout)
+            elif conn.is_closed:
+                raise ConnectionShutdown("Connection to %s was closed by server" % conn.endpoint)
+            else:
+                return conn
+        finally:
+            if host_conn is not None:
+                with host_conn._lock:
+                    if conn in host_conn._pending_connections:
+                        host_conn._pending_connections.remove(conn)
 
     def _build_ssl_context_from_options(self):
 
@@ -912,6 +975,17 @@ class Connection(object):
         return self.ssl_context.wrap_socket(self._socket, **opts)
 
     def _initiate_connection(self, sockaddr):
+        if self.features.shard_id is not None:
+            # A shard-aware port assigns the connection to the shard selected
+            # by its local port, so bind a port that maps to the wanted shard.
+            for port in DefaultShardAwarePortGenerator.generate(self.features.shard_id, self.total_shards):
+                try:
+                    self._socket.bind(('', port))
+                    break
+                except Exception as ex:
+                    log.debug("port=%d couldn't bind cause: %s", port, str(ex))
+            log.debug('connection (%r) port=%d should be shard_id=%d', id(self), port, port % self.total_shards)
+
         self._socket.connect(sockaddr)
 
     # PYTHON-1331
@@ -1342,9 +1416,12 @@ class Connection(object):
 
         log.debug("Received options response on new connection (%s) from %s",
                   id(self), self.endpoint)
+        self.features = ProtocolFeatures.parse_from_supported(options_response.options)
         supported_cql_versions = options_response.cql_versions
         remote_supported_compressions = options_response.options['COMPRESSION']
         self._product_type = options_response.options.get('PRODUCT_TYPE', [None])[0]
+        startup_options = {}
+        self.features.add_startup_options(startup_options)
 
         if self.cql_version:
             if self.cql_version not in supported_cql_versions:
@@ -1396,13 +1473,16 @@ class Connection(object):
                     self._compressor, self.decompressor = \
                         locally_supported_compressions[compression_type]
 
-        self._send_startup_message(compression_type, no_compact=self.no_compact)
+        self._send_startup_message(compression_type, no_compact=self.no_compact,
+                                   extra_options=startup_options)
 
     @defunct_on_error
-    def _send_startup_message(self, compression=None, no_compact=False):
+    def _send_startup_message(self, compression=None, no_compact=False, extra_options=None):
         log.debug("Sending StartupMessage on %s", self)
         opts = {'DRIVER_NAME': DRIVER_NAME,
                 'DRIVER_VERSION': DRIVER_VERSION}
+        if extra_options:
+            opts.update(extra_options)
         if compression:
             opts['COMPRESSION'] = compression
         if no_compact:

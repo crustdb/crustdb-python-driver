@@ -134,8 +134,11 @@ class Metadata(object):
 
     def refresh(self, connection, timeout, target_type=None, change_type=None, **kwargs):
 
-        server_version = self.get_host(connection.endpoint).release_version
-        dse_version = self.get_host(connection.endpoint).dse_version
+        # A connection opened through a node's shard-aware port keeps the
+        # host's ordinary endpoint as its original endpoint.
+        host = self.get_host(connection.original_endpoint)
+        server_version = host.release_version
+        dse_version = host.dse_version
         parser = get_schema_parser(connection, server_version, dse_version, timeout)
 
         if not target_type:

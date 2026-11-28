@@ -37,9 +37,33 @@ Features
 
 Installation
 ------------
-Installation through pip is recommended::
+This repository vendors the Apache Cassandra Python Driver 3.30.1 release
+(``cassandra_driver-3.30.1.tar.gz`` from dist.apache.org, SHA-256
+``0c6a3e1428f7c6a9aa6c944b9c47a37cd2cdbeb5b5a82d42c33afdd56f14e398``) with two
+local additions. The package version is ``3.30.1+crustdb.2``.
 
-    $ pip install cassandra-driver
+* The shard-aware connection pool of the ScyllaDB Python driver 3.29.11: a node
+  that advertises Scylla sharding metadata gets one connection per physical
+  shard, opened through its shard-aware port when available, and requests use
+  the connection of the shard that owns their routing token.
+  ``Cluster(shard_aware_options=...)`` disables the pool or only the
+  shard-aware port. ``Cluster(allow_control_connection_query_fallback=...)``
+  lets queries use the control connection when no node pool is usable.
+  Scylla tablets and the Scylla LWT, rate-limit and client-routes extensions
+  are not included.
+* The CRustDB P/E extension: a node that negotiates ``CRUSTDB_SHARDING``
+  reports its physical shard count P and effective shard count E in response
+  hints. Tokens route over E without reconnecting. A change of P rebuilds the
+  pool, while old connections finish their accepted requests and a failed
+  rebuild keeps the usable connections. Nodes without the extension keep their
+  ordinary Scylla or Cassandra behavior.
+
+Install it from the repository root with::
+
+    $ python3 -m pip install ./third_party/cassandra-python-driver
+
+Native builds need Python development headers, a C compiler and libev
+development headers. Generated Cython sources stay under ``build/cython``.
 
 For more complete installation instructions, see the
 `installation guide <https://docs.datastax.com/en/developer/python-driver/latest/installation/index.html>`_.

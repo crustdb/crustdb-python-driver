@@ -424,8 +424,17 @@ class WhiteListRoundRobinPolicy(RoundRobinPolicy):
         connections to.
         """
         self._allowed_hosts = tuple(hosts)
-        self._allowed_hosts_resolved = [endpoint[4][0] for a in self._allowed_hosts
-                                        for endpoint in socket.getaddrinfo(a, None, socket.AF_UNSPEC, socket.SOCK_STREAM)]
+        self._allowed_hosts_resolved = []
+        for h in self._allowed_hosts:
+            # A local socket endpoint (UnixSocketEndPoint) is identified by its
+            # path, which is also its Host address; ported from the ScyllaDB
+            # Python driver 3.29.11.
+            unix_socket_path = getattr(h, "_unix_socket_path", None)
+            if unix_socket_path:
+                self._allowed_hosts_resolved.append(unix_socket_path)
+            else:
+                self._allowed_hosts_resolved.extend([endpoint[4][0]
+                                        for endpoint in socket.getaddrinfo(h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)])
 
         RoundRobinPolicy.__init__(self)
 

@@ -18,8 +18,11 @@
 Connection pooling and host management.
 """
 
+from concurrent.futures import Future
+import copy
 from functools import total_ordering
 import logging
+import random
 import socket
 import time
 from threading import Lock, RLock, Condition
@@ -32,6 +35,7 @@ except ImportError:
 from cassandra import AuthenticationFailed
 from cassandra.connection import ConnectionException, EndPoint, DefaultEndPoint
 from cassandra.policies import HostDistance
+from cassandra.protocol_features import CRUSTDB_MAX_SHARDS
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +167,11 @@ class Host(object):
     lock = None
 
     _currently_handling_node_up = False
+
+    sharding_info = None
+    """
+    The Scylla sharding layout reported by this host, or :const:`None`.
+    """
 
     def __init__(self, endpoint, conviction_policy_factory, datacenter=None, rack=None, host_id=None):
         if endpoint is None:
@@ -372,6 +381,16 @@ class HostConnection(object):
     When using v3 of the native protocol, this is used instead of a connection
     pool per host (HostConnectionPool) due to the increased in-flight capacity
     of individual connections.
+
+    A node that advertises Scylla sharding metadata in SUPPORTED gets one
+    connection per physical shard, and each request uses the connection of the
+    shard that owns its routing token; this shard-aware pool is ported from the
+    ScyllaDB Python driver 3.29.11 (``cassandra/pool.py``). A CRustDB node that
+    negotiates ``CRUSTDB_SHARDING`` additionally reports the effective shard
+    count E through response hints: tokens route over E without reconnecting,
+    and a physical shard count change rebuilds the pool while old connections
+    finish their accepted requests. Any other node keeps one connection, as in
+    the upstream Apache driver.
     """
 
     host = None
@@ -380,9 +399,12 @@ class HostConnection(object):
     shutdown_on_error = False
 
     _session = None
-    _connection = None
     _lock = None
     _keyspace = None
+
+    # If the number of excess connections exceeds the number of shards times
+    # the number below, all excess connections will be closed.
+    max_excess_connections_per_shard_multiplier = 3
 
     def __init__(self, host, host_distance, session):
         self.host = host
@@ -390,12 +412,28 @@ class HostConnection(object):
         self._session = weakref.proxy(session)
         self._lock = Lock()
         # this is used in conjunction with the connection streams. Not using the connection lock because the connection can be replaced in the lifetime of the pool.
-        self._stream_available_condition = Condition(self._lock)
+        self._stream_available_condition = Condition(Lock())
         self._is_replacing = False
+        self._connecting = set()
+        self._connections = {}
+        self._sharding_info = None
+        self._crustdb_refreshing = False
+        self._pending_connections = []
+        # A pool of additional connections which are not used but affect how Scylla
+        # assigns shards to them. Scylla tends to assign the shard which has
+        # the lowest number of connections. If connections are not distributed
+        # evenly at the moment, we might need to open several dummy connections
+        # to other shards before Scylla returns a connection to the shards we are
+        # interested in.
+        # After we get at least one connection for each shard, we can close
+        # the additional connections.
+        self._excess_connections = set()
         # Contains connections which shouldn't be used anymore
         # and are waiting until all requests time out or complete
         # so that we can dispose of them.
         self._trash = set()
+        self._shard_connections_futures = []
+        self.advanced_shardaware_block_until = 0
 
         if host_distance == HostDistance.IGNORED:
             log.debug("Not opening connection to ignored host %s", self.host)
@@ -405,25 +443,158 @@ class HostConnection(object):
             return
 
         log.debug("Initializing connection for host %s", self.host)
-        self._connection = session.cluster.connection_factory(host.endpoint, on_orphaned_stream_released=self.on_orphaned_stream_released)
+        first_connection = session.cluster.connection_factory(self.host.endpoint, on_orphaned_stream_released=self.on_orphaned_stream_released)
+        log.debug("First connection created to %s for shard_id=%i", self.host, first_connection.features.shard_id)
+        self._connections[first_connection.features.shard_id] = first_connection
         self._keyspace = session.keyspace
+
         if self._keyspace:
-            self._connection.set_keyspace_blocking(self._keyspace)
+            first_connection.set_keyspace_blocking(self._keyspace)
+        if first_connection.features.sharding_info and not self._session.cluster.shard_aware_options.disable:
+            self._sharding_info = first_connection.features.sharding_info
+            self.host.sharding_info = self._sharding_info
+            self._open_connections_for_all_shards(first_connection.features.shard_id)
+
         log.debug("Finished initializing connection for host %s", self.host)
 
-    def _get_connection(self):
+    @property
+    def _shard_aware(self):
+        return self._sharding_info is not None and not self._session.cluster.shard_aware_options.disable
+
+    def observe_crustdb_sharding(self, hint):
+        """Apply an advisory P/E hint and schedule physical refresh on the existing executor."""
+        if len(hint) != 4 or self._sharding_info is None:
+            return
+        physical = (hint[0] << 8) | hint[1]
+        effective = (hint[2] << 8) | hint[3]
+        if not 1 <= effective <= physical <= CRUSTDB_MAX_SHARDS:
+            return
+        info = self._sharding_info
+        info.effective_shards = min(effective, info.shards_count)
+        if physical == info.shards_count:
+            return
+        self._schedule_crustdb_refresh()
+
+    def _schedule_crustdb_refresh(self):
+        with self._lock:
+            if self.is_shutdown or self._crustdb_refreshing:
+                return
+            self._crustdb_refreshing = True
+        future = self._session.submit(self._refresh_crustdb_sharding)
+        if future is None:
+            with self._lock:
+                self._crustdb_refreshing = False
+
+    def _refresh_crustdb_sharding(self):
+        """Publish fresh physical metadata and keep accepted requests on retired connections."""
+        connection = None
+        try:
+            connection = self._session.cluster.connection_factory(
+                self.host.endpoint, host_conn=self,
+                on_orphaned_stream_released=self.on_orphaned_stream_released)
+            if not connection.features.crustdb_sharding:
+                return
+            info = connection.features.sharding_info
+            shard = connection.features.shard_id
+            while True:
+                with self._lock:
+                    if self.is_shutdown:
+                        return
+                    keyspace = self._keyspace
+                if keyspace and connection.keyspace != keyspace:
+                    connection.set_keyspace_blocking(keyspace)
+                with self._lock:
+                    if self.is_shutdown:
+                        return
+                    if self._keyspace != keyspace:
+                        continue
+                    old_connections = tuple(self._connections.values())
+                    self._connections = {shard: connection}
+                    connection = None
+                    self._sharding_info = info
+                    self.host.sharding_info = info
+                    self._trash.update(old_connections)
+                    self._connecting.clear()
+                    for future in self._shard_connections_futures:
+                        future.cancel()
+                    self._shard_connections_futures = [
+                        future for future in self._shard_connections_futures if not future.done()]
+                    break
+            for old in old_connections:
+                with old.lock:
+                    idle = old.in_flight <= len(old.orphaned_request_ids)
+                if idle:
+                    with self._lock:
+                        self._trash.discard(old)
+                    old.close()
+            self._close_excess_connections()
+            self._open_connections_for_all_shards(shard)
+        except Exception:
+            log.warning("Could not refresh CRustDB pool for %s; retaining usable connections",
+                        self.host, exc_info=True)
+        finally:
+            if connection is not None:
+                connection.close()
+            with self._lock:
+                self._crustdb_refreshing = False
+
+    def _get_connection_for_routing_key(self, routing_key=None):
         if self.is_shutdown:
             raise ConnectionException(
                 "Pool for %s is shutdown" % (self.host,), self.host)
 
-        conn = self._connection
-        if not conn:
+        if not self._connections:
             raise NoConnectionsAvailable()
-        return conn
 
-    def borrow_connection(self, timeout):
-        conn = self._get_connection()
-        if conn.orphaned_threshold_reached:
+        shard_id = None
+        if self._shard_aware:
+            if routing_key:
+                t = self._session.cluster.metadata.token_map.token_class.from_key(routing_key)
+                shard_id = self._sharding_info.shard_id_from_token(t.value)
+            else:
+                shard_id = random.randrange(self._sharding_info.effective_shards)
+
+        conn = self._connections.get(shard_id)
+
+        # missing shard aware connection to shard_id, let's schedule an
+        # optimistic try to connect to it
+        if shard_id is not None:
+            if conn:
+                if conn.orphaned_threshold_reached and shard_id not in self._connecting:
+                    # The connection has met its orphaned stream ID limit
+                    # and needs to be replaced. Start opening a connection
+                    # to the same shard and replace when it is opened.
+                    self._connecting.add(shard_id)
+                    self._session.submit(self._open_connection_to_missing_shard, shard_id)
+                    log.debug(
+                        "Connection to shard_id=%i reached orphaned stream limit, replacing on host %s (%s/%i)",
+                        shard_id,
+                        self.host,
+                        len(self._connections),
+                        self._sharding_info.shards_count
+                    )
+            elif shard_id not in self._connecting:
+                # rate controlled optimistic attempt to connect to a missing shard
+                self._connecting.add(shard_id)
+                self._session.submit(self._open_connection_to_missing_shard, shard_id)
+                log.debug(
+                    "Trying to connect to missing shard_id=%i on host %s (%s/%i)",
+                    shard_id,
+                    self.host,
+                    len(self._connections),
+                    self._sharding_info.shards_count
+                )
+
+        if conn and not conn.is_closed:
+            return conn
+        active_connections = [conn for conn in list(self._connections.values()) if not conn.is_closed]
+        if active_connections:
+            return random.choice(active_connections)
+        return random.choice(list(self._connections.values()))
+
+    def borrow_connection(self, timeout, routing_key=None):
+        conn = self._get_connection_for_routing_key(routing_key)
+        if not self._shard_aware and conn.orphaned_threshold_reached:
             with self._lock:
                 if not self._is_replacing:
                     self._is_replacing = True
@@ -435,18 +606,28 @@ class HostConnection(object):
 
         start = time.time()
         remaining = timeout
+        last_retry = False
         while True:
+            if conn.is_closed:
+                # The connection might have been closed in the meantime - if so, try again
+                conn = self._get_connection_for_routing_key(routing_key)
             with conn.lock:
-                if not (conn.orphaned_threshold_reached and conn.is_closed) and conn.in_flight < conn.max_request_id:
+                if (not conn.is_closed or last_retry) and conn.in_flight < conn.max_request_id:
+                    # On last retry we ignore connection status, since it is better to return closed connection than
+                    #  raise Exception
                     conn.in_flight += 1
                     return conn, conn.get_request_id()
             if timeout is not None:
                 remaining = timeout - time.time() + start
                 if remaining < 0:
-                    break
+                    # When timeout reached we try to get connection last time and break if it fails
+                    if last_retry:
+                        break
+                    last_retry = True
+                    continue
             with self._stream_available_condition:
                 if conn.orphaned_threshold_reached and conn.is_closed:
-                    conn = self._get_connection()
+                    conn = self._get_connection_for_routing_key(routing_key)
                 else:
                     self._stream_available_condition.wait(remaining)
 
@@ -459,7 +640,23 @@ class HostConnection(object):
             with self._stream_available_condition:
                 self._stream_available_condition.notify()
 
+        if (connection.is_defunct or connection.is_closed) and connection in self._trash:
+            with self._lock:
+                self._trash.discard(connection)
+            return
+
         if connection.is_defunct or connection.is_closed:
+            # Physical retirement closes individual sockets before a routing
+            # hint necessarily arrives. A surviving socket still proves that
+            # the pool can serve requests while SUPPORTED refreshes its layout.
+            if connection.features.crustdb_sharding and self.open_count:
+                if not connection.signaled_error:
+                    connection.signaled_error = True
+                    with self._lock:
+                        if self._connections.get(connection.features.shard_id) is connection:
+                            self._connections.pop(connection.features.shard_id, None)
+                    self._schedule_crustdb_refresh()
+                return
             if connection.signaled_error and not self.shutdown_on_error:
                 return
 
@@ -478,22 +675,28 @@ class HostConnection(object):
             if is_down:
                 self.shutdown()
             else:
-                self._connection = None
+                connection.close()
                 with self._lock:
+                    if self.is_shutdown:
+                        return
+                    if self._connections.get(connection.features.shard_id) is connection:
+                        self._connections.pop(connection.features.shard_id, None)
                     if self._is_replacing:
                         return
                     self._is_replacing = True
                     self._session.submit(self._replace, connection)
-        else:
-            if connection in self._trash:
-                with connection.lock:
-                    if connection.in_flight == len(connection.orphaned_request_ids):
-                        with self._lock:
-                            if connection in self._trash:
-                                self._trash.remove(connection)
-                                log.debug("Closing trashed connection (%s) to %s", id(connection), self.host)
-                                connection.close()
-                return
+        elif connection in self._trash:
+            with connection.lock:
+                no_pending_requests = connection.in_flight <= len(connection.orphaned_request_ids)
+            if no_pending_requests:
+                with self._lock:
+                    close_connection = False
+                    if connection in self._trash:
+                        self._trash.remove(connection)
+                        close_connection = True
+                if close_connection:
+                    log.debug("Closing trashed connection (%s) to %s", id(connection), self.host)
+                    connection.close()
 
     def on_orphaned_stream_released(self):
         """
@@ -509,36 +712,75 @@ class HostConnection(object):
                 return
 
         log.debug("Replacing connection (%s) to %s", id(connection), self.host)
+        if self._shard_aware:
+            shard_id = connection.features.shard_id
+            with self._lock:
+                if self._connections.get(shard_id) is connection:
+                    del self._connections[shard_id]
+                self._connecting.add(shard_id)
+                self._is_replacing = False
+            self._session.submit(self._open_connection_to_missing_shard, shard_id)
+            with self._stream_available_condition:
+                self._stream_available_condition.notify()
+            return
+
         try:
             conn = self._session.cluster.connection_factory(self.host.endpoint, on_orphaned_stream_released=self.on_orphaned_stream_released)
             if self._keyspace:
                 conn.set_keyspace_blocking(self._keyspace)
-            self._connection = conn
         except Exception:
             log.warning("Failed reconnecting %s. Retrying." % (self.host.endpoint,))
             self._session.submit(self._replace, connection)
         else:
             with connection.lock:
                 with self._lock:
-                    if connection.orphaned_threshold_reached:
-                        if connection.in_flight == len(connection.orphaned_request_ids):
-                            connection.close()
-                        else:
-                            self._trash.add(connection)
+                    if self.is_shutdown:
+                        close_new = True
+                    else:
+                        close_new = False
+                        # Without shard awareness the pool holds exactly one connection.
+                        self._connections = {conn.features.shard_id: conn}
+                        if connection.orphaned_threshold_reached:
+                            if connection.in_flight == len(connection.orphaned_request_ids):
+                                connection.close()
+                            else:
+                                self._trash.add(connection)
                     self._is_replacing = False
-                    self._stream_available_condition.notify()
+            if close_new:
+                conn.close()
+            with self._stream_available_condition:
+                self._stream_available_condition.notify()
 
     def shutdown(self):
+        log.debug("Shutting down connections to %s", self.host)
         with self._lock:
             if self.is_shutdown:
                 return
             else:
                 self.is_shutdown = True
-            self._stream_available_condition.notify_all()
+            with self._stream_available_condition:
+                self._stream_available_condition.notify_all()
 
-        if self._connection:
-            self._connection.close()
-            self._connection = None
+            for future in self._shard_connections_futures:
+                future.cancel()
+
+            connections_to_close = self._connections.copy()
+            pending_connections_to_close = self._pending_connections.copy()
+            self._connections.clear()
+            self._pending_connections.clear()
+
+        # connection.close can call pool.return_connection, which will
+        #  obtain self._lock via self._stream_available_condition.
+        # So, it never should be called within self._lock context
+        for connection in connections_to_close.values():
+            log.debug("Closing connection (%s) to %s", id(connection), self.host)
+            connection.close()
+
+        for connection in pending_connections_to_close:
+            log.debug("Closing pending connection (%s) to %s", id(connection), self.host)
+            connection.close()
+
+        self._close_excess_connections()
 
         trash_conns = None
         with self._lock:
@@ -546,38 +788,279 @@ class HostConnection(object):
                 trash_conns = self._trash
                 self._trash = set()
 
-        if trash_conns is not None:
-            for conn in self._trash:
+        if trash_conns:
+            for conn in trash_conns:
                 conn.close()
 
+    def _close_excess_connections(self):
+        with self._lock:
+            if not self._excess_connections:
+                return
+            conns = self._excess_connections.copy()
+            self._excess_connections.clear()
+
+        for c in conns:
+            log.debug("Closing excess connection (%s) to %s", id(c), self.host)
+            c.close()
+
+    def disable_advanced_shard_aware(self, secs):
+        log.warning("disabling advanced_shard_aware for %i seconds, could be that this client is behind NAT?", secs)
+        self.advanced_shardaware_block_until = max(time.time() + secs, self.advanced_shardaware_block_until)
+
+    def _get_shard_aware_endpoint(self):
+        if (self.advanced_shardaware_block_until and self.advanced_shardaware_block_until > time.time()) or \
+           self._session.cluster.shard_aware_options.disable_shardaware_port:
+            return None
+
+        endpoint = None
+        if self._session.cluster.ssl_options and self._sharding_info.shard_aware_port_ssl:
+            endpoint = copy.copy(self.host.endpoint)
+            endpoint._port = self._sharding_info.shard_aware_port_ssl
+        elif self._sharding_info.shard_aware_port:
+            endpoint = copy.copy(self.host.endpoint)
+            endpoint._port = self._sharding_info.shard_aware_port
+
+        return endpoint
+
+    def _open_connection_to_missing_shard(self, shard_id):
+        """
+        Creates a new connection, checks its shard_id and populates our shard
+        aware connections if the current shard_id is missing a connection.
+
+        The `shard_id` parameter is only here to control parallelism on
+        attempts to connect. This means that if this attempt finds another
+        missing shard_id, we will keep it anyway.
+
+        NOTE: This is an optimistic implementation since we cannot control
+        which shard we want to connect to from the client side and depend on
+        the round-robin of the system.clients shard_id attribution.
+
+        If we get a duplicate connection to some shard, we put it into the
+        excess connection pool. The more connections a particular shard has,
+        the smaller the chance that further connections will be assigned
+        to that shard.
+        """
+        with self._lock:
+            if self.is_shutdown:
+                return
+        shard_aware_endpoint = self._get_shard_aware_endpoint()
+        log.debug("shard_aware_endpoint=%r", shard_aware_endpoint)
+        if shard_aware_endpoint:
+            try:
+                conn = self._session.cluster.connection_factory(shard_aware_endpoint, host_conn=self, on_orphaned_stream_released=self.on_orphaned_stream_released,
+                                                                shard_id=shard_id,
+                                                                total_shards=self._sharding_info.shards_count)
+                conn.original_endpoint = self.host.endpoint
+            except Exception as exc:
+                log.error("Failed to open connection to %s, on shard_id=%i: %s", self.host, shard_id, exc)
+                raise
+        else:
+            conn = self._session.cluster.connection_factory(self.host.endpoint, host_conn=self, on_orphaned_stream_released=self.on_orphaned_stream_released)
+
+        log.debug(
+            "Received a connection %s for shard_id=%i on host %s",
+            id(conn),
+            conn.features.shard_id if conn.features.shard_id is not None else -1,
+            self.host)
+        if self.is_shutdown:
+            log.debug("Pool for host %s is in shutdown, closing the new connection (%s)", self.host, id(conn))
+            conn.close()
+            return
+
+        if (self._sharding_info and conn.features.sharding_info and
+                self._sharding_info.shards_count != conn.features.sharding_info.shards_count):
+            # An older connect attempt may finish after a physical refresh.
+            conn.close()
+            self._connecting.discard(shard_id)
+            return
+
+        if shard_aware_endpoint and shard_id != conn.features.shard_id:
+            # connection didn't land on expected shared
+            # assuming behind a NAT, disabling advanced shard aware for a while
+            self.disable_advanced_shard_aware(10 * 60)
+
+        old_conn = self._connections.get(conn.features.shard_id)
+        if old_conn is None or old_conn.orphaned_threshold_reached:
+            log.debug(
+                "New connection (%s) created to shard_id=%i on host %s",
+                id(conn),
+                conn.features.shard_id,
+                self.host
+            )
+            old_conn = None
+            while True:
+                with self._lock:
+                    is_shutdown = self.is_shutdown
+                    keyspace = self._keyspace
+                if is_shutdown:
+                    break
+                # The reactor thread delivers the USE response and also takes
+                # this lock to return requests, so the round trip runs outside
+                # it; a keyspace changed meanwhile is applied before publishing.
+                if keyspace and conn.keyspace != keyspace:
+                    conn.set_keyspace_blocking(keyspace)
+                with self._lock:
+                    is_shutdown = self.is_shutdown
+                    if is_shutdown:
+                        break
+                    if self._keyspace != keyspace:
+                        continue
+                    if conn.features.shard_id in self._connections:
+                        # Move the current connection to the trash and use the new one from now on
+                        old_conn = self._connections[conn.features.shard_id]
+                        log.debug(
+                            "Replacing overloaded connection (%s) with (%s) for shard %i for host %s",
+                            id(old_conn),
+                            id(conn),
+                            conn.features.shard_id,
+                            self.host
+                        )
+                    self._connections[conn.features.shard_id] = conn
+                    break
+
+            if is_shutdown:
+                conn.close()
+                return
+
+            if old_conn is not None:
+                remaining = old_conn.in_flight - len(old_conn.orphaned_request_ids)
+                if remaining == 0:
+                    log.debug(
+                        "Immediately closing the old connection (%s) for shard %i on host %s",
+                        id(old_conn),
+                        old_conn.features.shard_id,
+                        self.host
+                    )
+                    old_conn.close()
+                else:
+                    log.debug(
+                        "Moving the connection (%s) for shard %i to trash on host %s, %i requests remaining",
+                        id(old_conn),
+                        old_conn.features.shard_id,
+                        self.host,
+                        remaining,
+                    )
+                    with self._lock:
+                        is_shutdown = self.is_shutdown
+                        if not is_shutdown:
+                            self._trash.add(old_conn)
+                    if is_shutdown:
+                        conn.close()
+            num_missing_or_needing_replacement = self.num_missing_or_needing_replacement
+            log.debug(
+                "Connected to %s/%i shards on host %s (%i missing or needs replacement)",
+                len(self._connections),
+                self._sharding_info.shards_count,
+                self.host,
+                num_missing_or_needing_replacement
+            )
+            if num_missing_or_needing_replacement == 0:
+                log.debug(
+                    "All shards of host %s have at least one connection, closing %i excess connections",
+                    self.host,
+                    len(self._excess_connections)
+                )
+                self._close_excess_connections()
+        elif self._sharding_info.shards_count == len(self._connections) and self.num_missing_or_needing_replacement == 0:
+            log.debug(
+                "All shards are already covered, closing newly opened excess connection %s for host %s",
+                id(self),
+                self.host
+            )
+            conn.close()
+        else:
+            if len(self._excess_connections) >= self._excess_connection_limit:
+                log.debug(
+                    "After connection %s is created excess connection pool size limit (%i) reached for host %s, closing all %i of them",
+                    id(conn),
+                    self._excess_connection_limit,
+                    self.host,
+                    len(self._excess_connections)
+                )
+                self._close_excess_connections()
+
+            log.debug(
+                "Putting a connection %s to shard %i to the excess pool of host %s",
+                id(conn),
+                conn.features.shard_id,
+                self.host
+            )
+            close_connection = False
+            with self._lock:
+                if self.is_shutdown:
+                    close_connection = True
+                else:
+                    self._excess_connections.add(conn)
+            if close_connection:
+                conn.close()
+        self._connecting.discard(shard_id)
+
+    def _open_connections_for_all_shards(self, skip_shard_id=None):
+        """
+        Loop over all the shards and try to open a connection to each one.
+        """
+        with self._lock:
+            if self.is_shutdown:
+                return
+
+            for shard_id in range(self._sharding_info.shards_count):
+                if skip_shard_id is not None and skip_shard_id == shard_id:
+                    continue
+                future = self._session.submit(self._open_connection_to_missing_shard, shard_id)
+                if isinstance(future, Future):
+                    self._connecting.add(shard_id)
+                    self._shard_connections_futures.append(future)
+
     def _set_keyspace_for_all_conns(self, keyspace, callback):
-        if self.is_shutdown or not self._connection:
+        """
+        Asynchronously sets the keyspace for all connections.  When all
+        connections have been set, `callback` will be called with two
+        arguments: this pool, and a list of any errors that occurred.
+        """
+        remaining_callbacks = set(self._connections.values())
+        remaining_callbacks_lock = Lock()
+        errors = []
+
+        if not remaining_callbacks:
+            callback(self, errors)
             return
 
         def connection_finished_setting_keyspace(conn, error):
             self.return_connection(conn)
-            errors = [] if not error else [error]
-            callback(self, errors)
+            with remaining_callbacks_lock:
+                remaining_callbacks.remove(conn)
+            if error:
+                errors.append(error)
+
+            if not remaining_callbacks:
+                callback(self, errors)
 
         self._keyspace = keyspace
-        self._connection.set_keyspace_async(keyspace, connection_finished_setting_keyspace)
+        for conn in list(self._connections.values()):
+            conn.set_keyspace_async(keyspace, connection_finished_setting_keyspace)
 
     def get_connections(self):
-        c = self._connection
-        return [c] if c else []
+        connections = self._connections
+        return list(connections.values()) if connections else []
 
     def get_state(self):
-        connection = self._connection
-        open_count = 1 if connection and not (connection.is_closed or connection.is_defunct) else 0
-        in_flights = [connection.in_flight] if connection else []
-        orphan_requests = [connection.orphaned_request_ids] if connection else []
-        return {'shutdown': self.is_shutdown, 'open_count': open_count, \
-            'in_flights': in_flights, 'orphan_requests': orphan_requests}
+        in_flights = [c.in_flight for c in list(self._connections.values())]
+        orphan_requests = [c.orphaned_request_ids for c in list(self._connections.values())]
+        return {'shutdown': self.is_shutdown, 'open_count': self.open_count, \
+                'in_flights': in_flights, 'orphan_requests': orphan_requests}
+
+    @property
+    def num_missing_or_needing_replacement(self):
+        return self._sharding_info.shards_count \
+            - sum(1 for c in list(self._connections.values()) if not c.orphaned_threshold_reached)
 
     @property
     def open_count(self):
-        connection = self._connection
-        return 1 if connection and not (connection.is_closed or connection.is_defunct) else 0
+        return sum([1 if c and not (c.is_closed or c.is_defunct) else 0 for c in list(self._connections.values())])
+
+    @property
+    def _excess_connection_limit(self):
+        return self._sharding_info.shards_count * self.max_excess_connections_per_shard_multiplier
 
 _MAX_SIMULTANEOUS_CREATION = 1
 _MIN_TRASH_INTERVAL = 10
@@ -620,7 +1103,8 @@ class HostConnectionPool(object):
         self.open_count = core_conns
         log.debug("Finished initializing new connection pool for host %s", self.host)
 
-    def borrow_connection(self, timeout):
+    def borrow_connection(self, timeout, routing_key=None):
+        # Protocol v1/v2 pools have no shard-aware routing; the routing key is unused.
         if self.is_shutdown:
             raise ConnectionException(
                 "Pool for %s is shutdown" % (self.host,), self.host)

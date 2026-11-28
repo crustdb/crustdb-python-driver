@@ -25,6 +25,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as wait_futures
 from copy import copy
+import enum
 from functools import partial, reduce, wraps
 from itertools import groupby, count, chain
 import json
@@ -80,6 +81,7 @@ from cassandra.query import (SimpleStatement, PreparedStatement, BoundStatement,
                              named_tuple_factory, dict_factory, tuple_factory, FETCH_SIZE_UNSET,
                              HostTargetingStatement)
 from cassandra.marshal import int64_pack
+from cassandra.protocol_features import CRUSTDB_SHARDING
 from cassandra.timestamps import MonotonicTimestampGenerator
 from cassandra.util import _resolve_contact_points_to_string_map, Version
 
@@ -504,8 +506,11 @@ class GraphAnalyticsExecutionProfile(GraphExecutionProfile):
 
 class ProfileManager(object):
 
-    def __init__(self):
+    def __init__(self, pools_allowed=True):
         self.profiles = dict()
+        # False when ControlConnectionQueryFallback.SkipPoolCreation keeps
+        # every host ignored: queries then use only the control connection.
+        self.pools_allowed = pools_allowed
 
     def _profiles_without_explicit_lbps(self):
         names = (profile_name for
@@ -517,6 +522,8 @@ class ProfileManager(object):
         )
 
     def distance(self, host):
+        if not self.pools_allowed:
+            return HostDistance.IGNORED
         distances = set(p.load_balancing_policy.distance(host) for p in self.profiles.values())
         return HostDistance.LOCAL if HostDistance.LOCAL in distances else \
             HostDistance.REMOTE if HostDistance.REMOTE in distances else \
@@ -531,10 +538,14 @@ class ProfileManager(object):
             p.load_balancing_policy.check_supported()
 
     def on_up(self, host):
+        if not self.pools_allowed:
+            return
         for p in self.profiles.values():
             p.load_balancing_policy.on_up(host)
 
     def on_down(self, host):
+        if not self.pools_allowed:
+            return
         for p in self.profiles.values():
             p.load_balancing_policy.on_down(host)
 
@@ -588,10 +599,58 @@ Selected using ``Session.execute_graph(execution_profile=EXEC_PROFILE_GRAPH_ANAL
 """
 
 
+class ShardAwareOptions:
+    """
+    Options of the shard-aware connection pool used against nodes that
+    advertise Scylla sharding metadata (ported from the ScyllaDB Python
+    driver 3.29.11).
+
+    ``disable`` keeps one ordinary connection per host. ``disable_shardaware_port``
+    keeps one connection per shard but opens it through the ordinary CQL port
+    instead of the shard-aware port.
+    """
+    disable = None
+    disable_shardaware_port = False
+
+    def __init__(self, opts=None, disable=None, disable_shardaware_port=None):
+        self.disable = disable
+        self.disable_shardaware_port = disable_shardaware_port
+        if opts:
+            if isinstance(opts, ShardAwareOptions):
+                self.__dict__.update(opts.__dict__)
+            elif isinstance(opts, dict):
+                self.__dict__.update(opts)
+
+
 class _ConfigMode(object):
     UNCOMMITTED = 0
     LEGACY = 1
     PROFILES = 2
+
+
+class ControlConnectionQueryFallback(enum.Enum):
+    """
+    Controls how application queries use the control connection when node pools
+    are unavailable (ported from the ScyllaDB Python driver 3.29.11).
+
+    ``Disabled`` requires a usable node pool for application queries. If the
+    driver cannot establish one during session startup, it raises
+    :class:`NoHostAvailable`.
+
+    ``Fallback`` still attempts to create node pools, but allows application
+    queries to fall back to the control connection when no usable node pool is
+    available. Session startup is allowed to proceed even if the initial pool
+    attempts all fail.
+
+    ``SkipPoolCreation`` disables node-pool creation for the session and uses
+    the control-connection fallback path for application queries.
+
+    The fallback path is not used for requests targeted to an explicit host.
+    """
+
+    Disabled = "Disabled"
+    Fallback = "Fallback"
+    SkipPoolCreation = "SkipPoolCreation"
 
 
 class Cluster(object):
@@ -1050,6 +1109,19 @@ class Cluster(object):
     used for columns in this cluster.
     """
 
+    shard_aware_options = None
+    """
+    A :class:`.ShardAwareOptions` (or a dict of its fields) that disables the
+    automatic shard-aware pool or only its shard-aware port.
+    """
+
+    allow_control_connection_query_fallback = ControlConnectionQueryFallback.Disabled
+    """
+    A :class:`.ControlConnectionQueryFallback` value that controls whether
+    application queries may use the control connection when no node pool is
+    usable, or skip node-pool creation entirely.
+    """
+
     @property
     def schema_metadata_enabled(self):
         """
@@ -1152,13 +1224,19 @@ class Cluster(object):
                  monitor_reporting_interval=30,
                  client_id=None,
                  cloud=None,
-                 column_encryption_policy=None):
+                 column_encryption_policy=None,
+                 shard_aware_options=None,
+                 allow_control_connection_query_fallback=ControlConnectionQueryFallback.Disabled):
         """
         ``executor_threads`` defines the number of threads in a pool for handling asynchronous tasks such as
         establishing connection pools or refreshing metadata.
 
         Any of the mutable Cluster attributes may be set as keyword arguments to the constructor.
         """
+        if not isinstance(allow_control_connection_query_fallback, ControlConnectionQueryFallback):
+            raise TypeError(
+                "allow_control_connection_query_fallback must be a ControlConnectionQueryFallback value")
+
         if connection_class is not None:
             self.connection_class = connection_class
 
@@ -1276,7 +1354,8 @@ class Cluster(object):
         else:
             self.timestamp_generator = MonotonicTimestampGenerator()
 
-        self.profile_manager = ProfileManager()
+        self.profile_manager = ProfileManager(
+            pools_allowed=allow_control_connection_query_fallback != ControlConnectionQueryFallback.SkipPoolCreation)
         self.profile_manager.profiles[EXEC_PROFILE_DEFAULT] = ExecutionProfile(
             self.load_balancing_policy,
             self.default_retry_policy,
@@ -1355,6 +1434,8 @@ class Cluster(object):
         self.reprepare_on_up = reprepare_on_up
         self.monitor_reporting_enabled = monitor_reporting_enabled
         self.monitor_reporting_interval = monitor_reporting_interval
+        self.shard_aware_options = ShardAwareOptions(opts=shard_aware_options)
+        self.allow_control_connection_query_fallback = allow_control_connection_query_fallback
 
         self._listeners = set()
         self._listener_lock = Lock()
@@ -1749,6 +1830,31 @@ class Cluster(object):
         holders.append(self.control_connection)
         return holders
 
+    def get_all_pools(self):
+        pools = []
+        for s in tuple(self.sessions):
+            pools.extend(s.get_pools())
+        return pools
+
+    def is_shard_aware(self):
+        """
+        Whether this cluster's session pools use per-shard connections.
+        """
+        pools = self.get_all_pools()
+        return bool(pools and pools[0]._sharding_info)
+
+    def shard_aware_stats(self):
+        """
+        Per host endpoint: the physical shard count, the effective (routed)
+        shard count and the number of connected shards; :const:`None` when the
+        pools are not shard-aware.
+        """
+        if self.is_shard_aware():
+            return {str(pool.host.endpoint): {'shards_count': pool._sharding_info.shards_count,
+                                              'effective_shards': pool._sharding_info.effective_shards,
+                                              'connected': len(pool._connections.keys())}
+                    for pool in self.get_all_pools()}
+
     def shutdown(self):
         """
         Closes all sessions and connection associated with this Cluster.
@@ -1843,7 +1949,7 @@ class Cluster(object):
         """
         Intended for internal use only.
         """
-        if self.is_shutdown:
+        if self.is_shutdown or self.allow_control_connection_query_fallback == ControlConnectionQueryFallback.SkipPoolCreation:
             return
 
         log.debug("Waiting to acquire lock for handling up status of node %s", host)
@@ -1940,7 +2046,7 @@ class Cluster(object):
         """
         Intended for internal use only.
         """
-        if self.is_shutdown:
+        if self.is_shutdown or self.allow_control_connection_query_fallback == ControlConnectionQueryFallback.SkipPoolCreation:
             return
 
         with host.lock:
@@ -2552,20 +2658,24 @@ class Session(object):
 
         # create connection pools in parallel
         self._initial_connect_futures = set()
-        for host in hosts:
-            future = self.add_or_renew_pool(host, is_host_addition=False)
-            if future:
-                self._initial_connect_futures.add(future)
+        fallback_mode = self.cluster.allow_control_connection_query_fallback
+        if fallback_mode is not ControlConnectionQueryFallback.SkipPoolCreation:
+            for host in hosts:
+                future = self.add_or_renew_pool(host, is_host_addition=False)
+                if future:
+                    self._initial_connect_futures.add(future)
 
-        futures = wait_futures(self._initial_connect_futures, return_when=FIRST_COMPLETED)
-        while futures.not_done and not any(f.result() for f in futures.done):
-            futures = wait_futures(futures.not_done, return_when=FIRST_COMPLETED)
+            futures = wait_futures(self._initial_connect_futures, return_when=FIRST_COMPLETED)
+            while futures.not_done and not any(f.result() for f in futures.done):
+                futures = wait_futures(futures.not_done, return_when=FIRST_COMPLETED)
 
-        if not any(f.result() for f in self._initial_connect_futures):
-            msg = "Unable to connect to any servers"
-            if self.keyspace:
-                msg += " using keyspace '%s'" % self.keyspace
-            raise NoHostAvailable(msg, [h.address for h in hosts])
+            # Only Disabled requires an initial pool to come up.
+            if not any(f.result() for f in self._initial_connect_futures) and \
+                    fallback_mode is ControlConnectionQueryFallback.Disabled:
+                msg = "Unable to connect to any servers"
+                if self.keyspace:
+                    msg += " using keyspace '%s'" % self.keyspace
+                raise NoHostAvailable(msg, [h.address for h in hosts])
 
         self.session_id = uuid.uuid4()
         self._graph_paging_available = self._check_graph_paging_available()
@@ -3281,6 +3391,9 @@ class Session(object):
         """
         For internal use only.
         """
+        if self.cluster.allow_control_connection_query_fallback is ControlConnectionQueryFallback.SkipPoolCreation:
+            return None
+
         distance = self._profile_manager.distance(host)
         if distance == HostDistance.IGNORED:
             return None
@@ -3355,6 +3468,9 @@ class Session(object):
 
         For internal use only.
         """
+        if self.cluster.allow_control_connection_query_fallback is ControlConnectionQueryFallback.SkipPoolCreation:
+            return set()
+
         futures = set()
         for host in self.cluster.metadata.all_hosts():
             distance = self._profile_manager.distance(host)
@@ -4153,8 +4269,9 @@ class ControlConnection(object):
                                   if peers_query_type == self.PeersQueryType.PEERS_SCHEMA
                                   else self._SELECT_PEERS_NO_TOKENS_TEMPLATE)
 
-                host_release_version = self._cluster.metadata.get_host(connection.endpoint).release_version
-                host_dse_version = self._cluster.metadata.get_host(connection.endpoint).dse_version
+                original_endpoint_host = self._cluster.metadata.get_host(connection.original_endpoint)
+                host_release_version = original_endpoint_host.release_version
+                host_dse_version = original_endpoint_host.dse_version
                 uses_native_address_query = (
                     host_dse_version and Version(host_dse_version) >= self._MINIMUM_NATIVE_ADDRESS_DSE_VERSION)
 
@@ -4393,6 +4510,7 @@ class ResponseFuture(object):
     _continuous_paging_options = None
     _continuous_paging_session = None
     _host = None
+    _control_connection_query_attempted = False
 
     _warned_timeout = False
 
@@ -4484,11 +4602,24 @@ class ResponseFuture(object):
                         self._connection.orphaned_threshold_reached = True
 
                 pool.return_connection(self._connection, stream_was_orphaned=True)
+            elif self._connection.is_control_connection:
+                # A control-connection fallback query has no pool; keep its
+                # stream ID reserved in the same way.
+                with self._connection.lock:
+                    self._connection.orphaned_request_ids.add(self._req_id)
+                    if len(self._connection.orphaned_request_ids) >= self._connection.orphaned_threshold:
+                        self._connection.orphaned_threshold_reached = True
 
         errors = self._errors
         if not errors:
             if self.is_schema_agreed:
-                key = str(self._current_host.endpoint) if self._current_host else 'no host queried before timeout'
+                if self._current_host is None:
+                    key = 'no host queried before timeout'
+                elif self._connection is not None and self._connection.is_control_connection:
+                    control_host = self.session.cluster.get_control_connection_host()
+                    key = str(control_host.endpoint) if control_host is not None else str(self._connection.endpoint)
+                else:
+                    key = str(self._current_host.endpoint)
                 errors = {key: "Client request timeout. See Session.execute[_async](timeout)"}
             else:
                 connection = self.session.cluster.control_connection._connection
@@ -4544,13 +4675,112 @@ class ResponseFuture(object):
                 self._on_timeout()
                 return True
         if error_no_hosts:
+            if self._fallback_to_control_connection():
+                req_id = self._query_control_connection()
+                if req_id is not None:
+                    self._req_id = req_id
+                    return True
+
             self._set_final_exception(NoHostAvailable(
                 "Unable to complete the operation against any hosts", self._errors))
         return False
 
-    def _query(self, host, message=None, cb=None):
+    def _has_usable_node_pool(self):
+        try:
+            pools = tuple(self.session._pools.values())
+        except (AttributeError, TypeError):
+            return False
+
+        return any(pool and not pool.is_shutdown for pool in pools)
+
+    def _fallback_to_control_connection(self):
+        fallback_mode = self.session.cluster.allow_control_connection_query_fallback
+        if fallback_mode is ControlConnectionQueryFallback.Disabled:
+            return False
+        if self._host or self._control_connection_query_attempted:
+            return False
+        if fallback_mode is ControlConnectionQueryFallback.SkipPoolCreation:
+            return True
+        return not self._has_usable_node_pool()
+
+    def _borrow_control_connection(self, connection):
+        with connection.lock:
+            if connection.in_flight >= connection.max_request_id:
+                raise NoConnectionsAvailable("All request IDs are currently in use")
+            connection.in_flight += 1
+            return connection.get_request_id()
+
+    def _release_control_connection_request(self, connection, request_id):
+        with connection.lock:
+            connection.in_flight -= 1
+            connection.request_ids.append(request_id)
+            connection._requests.pop(request_id, None)
+
+    def _handle_control_connection_response(self, connection, cb, response):
+        with connection.lock:
+            connection.in_flight -= 1
+        cb(response)
+
+    def _query_control_connection(self, message=None, cb=None, connection=None, host=None):
+        self._control_connection_query_attempted = True
+
         if message is None:
             message = self.message
+
+        if connection is None:
+            control_connection = self.session.cluster.control_connection
+            connection = control_connection._connection if control_connection else None
+        if not connection:
+            self._errors['control connection'] = ConnectionException("Control connection is not connected")
+            return None
+
+        if host is None:
+            host = self.session.cluster.get_control_connection_host() or connection.endpoint
+        self._current_host = host
+
+        request_id = None
+        request_sent = False
+        try:
+            request_id = self._borrow_control_connection(connection)
+            self._connection = connection
+            result_meta = self.prepared_statement.result_metadata if self.prepared_statement else []
+            if cb is None:
+                cb = partial(self._set_result, host, connection, None)
+            cb = partial(self._handle_control_connection_response, connection, cb)
+
+            log.debug("No usable node pools; falling back to control connection for host %s", host)
+            self.request_encoded_size = connection.send_msg(message, request_id, cb=cb,
+                                                            encoder=self._protocol_handler.encode_message,
+                                                            decoder=self._protocol_handler.decode_message,
+                                                            result_metadata=result_meta)
+            request_sent = True
+            self.attempted_hosts.append(host)
+            return request_id
+        except NoConnectionsAvailable as exc:
+            log.debug("Control connection is at capacity")
+            self._errors[host] = exc
+        except ConnectionBusy as exc:
+            log.debug("Control connection is busy")
+            self._errors[host] = exc
+        except Exception as exc:
+            log.debug("Error querying control connection", exc_info=True)
+            self._errors[host] = exc
+            if self._metrics is not None:
+                self._metrics.on_connection_error()
+        finally:
+            if request_id is not None and not request_sent:
+                self._release_control_connection_request(connection, request_id)
+
+        return None
+
+    def _query(self, host, message=None, cb=None, retry_closed=True):
+        if message is None:
+            message = self.message
+        # The callback built below is bound to the borrowed connection, so a
+        # retry on another socket must build its own.
+        caller_cb = cb
+
+        self._control_connection_query_attempted = False
 
         pool = self.session._pools.get(host)
         if not pool:
@@ -4565,7 +4795,8 @@ class ResponseFuture(object):
         connection = None
         try:
             # TODO get connectTimeout from cluster settings
-            connection, request_id = pool.borrow_connection(timeout=2.0)
+            routing_key = self.query.routing_key if self.query else None
+            connection, request_id = pool.borrow_connection(timeout=2.0, routing_key=routing_key)
             self._connection = connection
             result_meta = self.prepared_statement.result_metadata if self.prepared_statement else []
 
@@ -4591,6 +4822,16 @@ class ResponseFuture(object):
                 self._metrics.on_connection_error()
             if connection:
                 pool.return_connection(connection)
+                # send_msg rejected this request before accepting it. Retry
+                # once on a surviving socket if a physical resize retired the
+                # borrowed connection in the meantime. A caller-supplied
+                # callback may be bound to that connection, so only requests
+                # whose callback this method builds are retried.
+                if (retry_closed and caller_cb is None
+                        and isinstance(exc, ConnectionShutdown)
+                        and connection.features.crustdb_sharding
+                        and not pool.is_shutdown and pool.open_count):
+                    return self._query(host, message, None, retry_closed=False)
 
         return None
 
@@ -4659,12 +4900,17 @@ class ResponseFuture(object):
         self._event.clear()
         self._final_result = _NOT_SET
         self._final_exception = None
+        self._control_connection_query_attempted = False
         self._start_timer()
         self.send_request()
 
     def _reprepare(self, prepare_message, host, connection, pool):
         cb = partial(self.session.submit, self._execute_after_prepare, host, connection, pool)
-        request_id = self._query(host, prepare_message, cb=cb)
+        if pool is None and connection is not None and connection.is_control_connection:
+            request_id = self._query_control_connection(prepare_message, cb=cb,
+                                                        connection=connection, host=host)
+        else:
+            request_id = self._query(host, prepare_message, cb=cb)
         if request_id is None:
             # try to submit the original prepared statement on some other host
             self.send_request()
@@ -4683,6 +4929,11 @@ class ResponseFuture(object):
 
             self._warnings = getattr(response, 'warnings', None)
             self._custom_payload = getattr(response, 'custom_payload', None)
+
+            if self._custom_payload and pool and connection.features.crustdb_sharding:
+                hint = self._custom_payload.get(CRUSTDB_SHARDING)
+                if hint is not None:
+                    pool.observe_crustdb_sharding(hint)
 
             if isinstance(response, ResultMessage):
                 if response.kind == RESULT_KIND_SET_KEYSPACE:
@@ -4803,6 +5054,14 @@ class ResponseFuture(object):
                 cl = getattr(self.message, 'consistency_level', None)
                 retry = self._retry_policy.on_request_error(
                     self.query, cl, error=response, retry_num=self._query_retries)
+                if (isinstance(response, ConnectionShutdown)
+                        and connection.features.crustdb_sharding
+                        and pool and not pool.is_shutdown and pool.open_count
+                        and self.query and self.query.is_idempotent
+                        and retry[0] == RetryPolicy.RETRY_NEXT_HOST):
+                    # The host remains usable during physical pool retirement.
+                    # Preserve the retry policy and replay only idempotent work.
+                    retry = (RetryPolicy.RETRY,) + retry[1:]
                 self._handle_retry_decision(retry, response, host)
             elif isinstance(response, Exception):
                 if hasattr(response, 'to_exception'):
@@ -4866,7 +5125,10 @@ class ResponseFuture(object):
 
                 # use self._query to re-use the same host and
                 # at the same time properly borrow the connection
-                request_id = self._query(host)
+                if pool is None and connection is not None and connection.is_control_connection:
+                    request_id = self._query_control_connection(connection=connection, host=host)
+                else:
+                    request_id = self._query(host)
                 if request_id is None:
                     # this host errored out, move on to the next
                     self.send_request()
@@ -4973,6 +5235,11 @@ class ResponseFuture(object):
         if self._final_exception:
             # the connection probably broke while we were waiting
             # to retry the operation
+            return
+
+        if self._control_connection_query_attempted:
+            self._control_connection_query_attempted = False
+            self.send_request()
             return
 
         if reuse_connection and self._query(host) is not None:
