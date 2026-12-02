@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modified by CRustDB: tokens route over the effective shard count of the CRustDB P/E extension.
 
 from libc.stdint cimport INT64_MIN, UINT32_MAX, uint64_t, int64_t
 

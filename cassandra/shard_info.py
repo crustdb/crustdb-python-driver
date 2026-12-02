@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modified by CRustDB: tokens route over the effective shard count of the CRustDB P/E extension.
 
 import logging
 from cassandra.murmur3 import INT64_MIN

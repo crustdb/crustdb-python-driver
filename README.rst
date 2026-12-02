@@ -1,3 +1,4 @@
+.. Modified by CRustDB: the Installation section describes this fork.
 
 .. |license| image:: https://img.shields.io/badge/License-Apache%202.0-blue.svg
     :target: https://opensource.org/licenses/Apache-2.0
@@ -40,7 +41,7 @@ Installation
 This repository contains the Apache Cassandra Python Driver 3.30.1 release
 (``cassandra_driver-3.30.1.tar.gz`` from dist.apache.org, SHA-256
 ``0c6a3e1428f7c6a9aa6c944b9c47a37cd2cdbeb5b5a82d42c33afdd56f14e398``) with two
-local additions. The package version is ``3.30.1+crustdb.2``.
+local additions. The package version is ``3.30.1+crustdb.3``.
 
 * The shard-aware connection pool of the ScyllaDB Python driver 3.29.11: a node
   that advertises Scylla sharding metadata gets one connection per physical
@@ -58,9 +59,11 @@ local additions. The package version is ``3.30.1+crustdb.2``.
   rebuild keeps the usable connections. Nodes without the extension keep their
   ordinary Scylla or Cassandra behavior.
 
+Files changed by CRustDB carry a ``Modified by CRustDB`` notice.
+
 Install a release tag with pip::
 
-    $ python3 -m pip install "cassandra-driver @ git+https://github.com/crustdb/crustdb-python-driver.git@v3.30.1+crustdb.2"
+    $ python3 -m pip install "cassandra-driver @ git+https://github.com/crustdb/crustdb-python-driver.git@v3.30.1+crustdb.3"
 
 or install a checkout from its root with::
 
